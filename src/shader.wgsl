@@ -226,10 +226,25 @@ struct DOut {
     @location(2) col: vec4<f32>,
 };
 
-// dots: one quad per ring point. Dust scatters them off the strands and lets depth of field turn the near and far
+// dots: one triangle per ring point. Dust scatters them off the strands and lets depth of field turn the near and far
 // ones into discs; halftone sizes them by the light, on the lattice the strands and the steps make.
+//
+// Two ways to draw them, the same vertices either way. `vs_dot`: one instance of 3 vertices per dot. `vs_dot_list`:
+// one list of 3 vertices per dot, which NVIDIA needs: it packs an instanced draw's vertices into its batches instance
+// by instance, so a lone triangle per instance leaves most of every batch idle and starves the rasteriser behind it
+// (with a couple of million dots, twice the time). AMD packs instances well and is a little faster instanced.
 @vertex
 fn vs_dot(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> DOut {
+    return dot_vertex(vi, ii);
+}
+
+@vertex
+fn vs_dot_list(@builtin(vertex_index) v: u32) -> DOut {
+    let ii = v / 3u;
+    return dot_vertex(v - ii * 3u, ii);
+}
+
+fn dot_vertex(vi: u32, ii: u32) -> DOut {
     let n = u.ids.x;
     let len = u.ids.y;
     let m = u.ids.w;

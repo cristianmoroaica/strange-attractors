@@ -190,6 +190,8 @@ pub struct Renderer {
     flow: Layer,
     cross: Layer,
     dot: Layer,
+    /// dots drawn as one list rather than one instance each (see vs_dot)
+    dot_list: bool,
     mote: Layer,
     pp_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -366,7 +368,7 @@ impl Renderer {
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         };
-        let layer = |vs: &str, fs: &str, sheet: bool, unseen: bool| {
+        let layer_as = |vs: &str, fs: &str, sheet: bool, unseen: bool, topology: wgpu::PrimitiveTopology| {
             let targets = [Some(wgpu::ColorTargetState { format, blend: if unseen { None } else { Some(over) }, write_mask: if unseen { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL } })];
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(vs),
@@ -384,7 +386,7 @@ impl Renderer {
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
                 fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some(fs), compilation_options: Default::default(), targets: &targets }),
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                primitive: wgpu::PrimitiveState { topology, ..Default::default() },
                 depth_stencil: Some(depth(sheet, wgpu::CompareFunction::LessEqual)),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
@@ -392,7 +394,11 @@ impl Renderer {
             });
             Layer { buf, bind, pipe }
         };
-        let (sheet, flow, cross, dot) = (layer("vs_sheet", "fs_sheet", true, false), layer("vs_flow", "fs_line", false, false), layer("vs_cross", "fs_line", false, false), layer("vs_dot", "fs_dot", false, false));
+        let layer = |vs: &str, fs: &str, sheet: bool, unseen: bool| layer_as(vs, fs, sheet, unseen, wgpu::PrimitiveTopology::TriangleStrip);
+        let (sheet, flow, cross) = (layer("vs_sheet", "fs_sheet", true, false), layer("vs_flow", "fs_line", false, false), layer("vs_cross", "fs_line", false, false));
+        // (see vs_dot)
+        let dot_list = device.adapter_info().vendor == 0x10de;
+        let dot = if dot_list { layer_as("vs_dot_list", "fs_dot", false, false, wgpu::PrimitiveTopology::TriangleList) } else { layer("vs_dot", "fs_dot", false, false) };
         let sheet_unseen = layer("vs_sheet", "fs_sheet", true, true).pipe;
         let mote = layer("vs_mote", "fs_dot", false, false);
         let veil_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -508,6 +514,7 @@ impl Renderer {
             flow,
             cross,
             dot,
+            dot_list,
             mote,
             pp_bgl,
             sampler: veil_sampler,
@@ -803,7 +810,11 @@ impl Renderer {
                 rp.set_bind_group(0, self.t.veil.as_ref().map(|v| &v.dot_bind).unwrap_or(&self.dot.bind), &[]);
                 let st = self.prof.as_mut().and_then(|p| p.stat("dots"));
                 if let Some((qs, i)) = st { rp.begin_pipeline_statistics_query(qs, i); }
-                rp.draw(0..3, first * n..rows * n);
+                if self.dot_list {
+                    rp.draw(first * n * 3..rows * n * 3, 0..1);
+                } else {
+                    rp.draw(0..3, first * n..rows * n);
+                }
                 if st.is_some() { rp.end_pipeline_statistics_query(); }
             if let Some(p) = self.prof.as_mut() { let i = p.mark("dots"); rp.write_timestamp(&p.qs, i); }
             }
