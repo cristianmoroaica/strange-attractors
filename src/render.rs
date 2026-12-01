@@ -60,6 +60,7 @@ struct Targets {
     mid: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     w: u32,
     h: u32,
+    cache: Option<Cache>,
 }
 
 /// GPU timestamps around every draw (see `gpu::profiling`): summed per label until `report`
@@ -222,6 +223,72 @@ pub struct Renderer {
     seen_epoch: u32,
     /// GPU timings and counts per draw, with `ATTRACTOR_PROF`
     pub prof: Option<Prof>,
+    cache_pipe: wgpu::RenderPipeline,
+    cache_pipes: CachePipes,
+    /// the older part of the strands is drawn again at least every this many frames (`ATTRACTOR_CACHE`; 0: no cache)
+    cache_every: u32,
+    cached: Option<Cached>,
+    frame_no: u64,
+    /// how many frames drew the cache again
+    pub cache_draws: u64,
+}
+
+// The cache's picture is in the scene's own format: the looks are drawn into 8-bit sRGB, where a blurred line's faint
+// fragments round away as they land, and their look depends on that. A half-float cache kept every one of them and drew
+// heavily blurred strands (a large `dof`) as bright ridges, up to 75/255 off; in the scene's format they match.
+
+/// the sheet (depth only), flow and dot pipelines again, drawing into the cache
+struct CachePipes {
+    sheet: wgpu::RenderPipeline,
+    flow: wgpu::RenderPipeline,
+    dot: wgpu::RenderPipeline,
+}
+
+/// the older part of the strands, drawn on its own
+struct Cache {
+    view: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    group: wgpu::BindGroup,
+}
+
+/// what the cache holds: the points from ring age `j0` on, as they were `steps` steps in
+#[derive(Clone, Copy)]
+struct Cached {
+    steps: u64,
+    epoch: u32,
+    j0: u32,
+    frame: u64,
+    /// the camera it was drawn with
+    vp: glam::Mat4,
+}
+
+/// The cache holds the strands from this ring age on. Younger points change under the eye: the dots swell in over
+/// their first 40 steps and the lines over their first 8, so those are drawn every frame.
+const CACHE_FROM: u32 = 48;
+/// The cache is drawn again once the camera has carried any of its points this far (px) from where it drew them.
+const CACHE_DRIFT: f32 = 0.5;
+
+/// how far (px) the camera's move from `a` to `b` carries the older points on the screen, at most (over a sample)
+fn drift(world: &World, a: &glam::Mat4, b: &glam::Mat4, (w, h): (f32, f32)) -> f32 {
+    let tr = &world.trails;
+    let (n, len) = (tr.n, tr.len);
+    let mut worst = 0.0f32;
+    for t in (0..n).step_by((n / 24).max(1)) {
+        for j in (CACHE_FROM as usize..len).step_by((len / 12).max(1)) {
+            let p = tr.ring[((tr.head + len - j) % len) * n + t];
+            if p[3] == 0.0 {
+                continue;
+            }
+            let q = glam::Vec4::new(p[0], p[1], p[2], 1.0);
+            let (u, v) = (*a * q, *b * q);
+            if u.w < 0.05 || v.w < 0.05 {
+                continue;
+            }
+            let (dx, dy) = ((u.x / u.w - v.x / v.w) * 0.5 * w, (u.y / u.w - v.y / v.w) * 0.5 * h);
+            worst = worst.max(dx.hypot(dy));
+        }
+    }
+    worst
 }
 
 /// the size the scene is drawn at, and the whole number it is scaled up by afterwards (0: by filtering, or not at all)
@@ -368,7 +435,7 @@ impl Renderer {
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         };
-        let layer_as = |vs: &str, fs: &str, sheet: bool, unseen: bool, topology: wgpu::PrimitiveTopology| {
+        let layer_in = |vs: &str, fs: &str, sheet: bool, unseen: bool, topology: wgpu::PrimitiveTopology, format: wgpu::TextureFormat| {
             let targets = [Some(wgpu::ColorTargetState { format, blend: if unseen { None } else { Some(over) }, write_mask: if unseen { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL } })];
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(vs),
@@ -394,7 +461,14 @@ impl Renderer {
             });
             Layer { buf, bind, pipe }
         };
+        let layer_as = |vs: &str, fs: &str, sheet: bool, unseen: bool, topology: wgpu::PrimitiveTopology| layer_in(vs, fs, sheet, unseen, topology, format);
         let layer = |vs: &str, fs: &str, sheet: bool, unseen: bool| layer_as(vs, fs, sheet, unseen, wgpu::PrimitiveTopology::TriangleStrip);
+        let strip = wgpu::PrimitiveTopology::TriangleStrip;
+        let cache_pipes = CachePipes {
+            sheet: layer_in("vs_sheet", "fs_sheet", true, true, strip, format).pipe,
+            flow: layer_in("vs_flow", "fs_line", false, false, strip, format).pipe,
+            dot: if device.adapter_info().vendor == 0x10de { layer_in("vs_dot_list", "fs_dot", false, false, wgpu::PrimitiveTopology::TriangleList, format).pipe } else { layer_in("vs_dot", "fs_dot", false, false, strip, format).pipe },
+        };
         let (sheet, flow, cross) = (layer("vs_sheet", "fs_sheet", true, false), layer("vs_flow", "fs_line", false, false), layer("vs_cross", "fs_line", false, false));
         // (see vs_dot)
         let dot_list = device.adapter_info().vendor == 0x10de;
@@ -466,6 +540,7 @@ impl Renderer {
         let nearest = device.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: wgpu::AddressMode::ClampToEdge, address_mode_v: wgpu::AddressMode::ClampToEdge, ..Default::default() });
         let ground = pp_make("vs_full", "fs_ground", None, true, &[]);
         let blit = pp_make("vs_full", "fs_blit", None, false, &[]);
+        let cache_pipe = pp_make("vs_full", "fs_cache", Some(over), true, &[]);
         let text = pp_make("vs_text", "fs_text", Some(over), true, &[Some(text_layout)]);
         let sampler = &veil_sampler;
         // the logo's mask: a 1x1 transparent texel when there is none, so the ground always binds the same layout
@@ -533,7 +608,13 @@ impl Renderer {
             text_tick: -1,
             annot: None,
             logo_aspect,
-            t: Targets { veil: None, k: 0, depth: tex2d(device, 1, 1, DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()), mid: None, w: 0, h: 0 },
+            t: Targets { veil: None, k: 0, depth: tex2d(device, 1, 1, DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()), mid: None, w: 0, h: 0, cache: None },
+            cache_pipe,
+            cache_pipes,
+            cache_every: std::env::var("ATTRACTOR_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
+            cached: None,
+            frame_no: 0,
+            cache_draws: 0,
             out: (0, 0),
             n,
             len,
@@ -584,7 +665,14 @@ impl Renderer {
             let dot_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.bgl, entries: &strand_entries(&self.dot.buf, &self.ring, &view, &self.sampler, &self.paper) });
             Veil { view, depth, dot_bind }
         });
-        self.t = Targets { veil, k, depth, mid, w, h };
+        let cache = (self.cache_every > 0).then(|| {
+            let view = tex2d(&self.device, w, h, self.format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
+            let depth = tex2d(&self.device, w, h, DEPTH, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+            let group = tex_group(&self.device, &self.pp_bgl, &self.nearest, &view, &self.pass_buf, &self.paper);
+            Cache { view, depth, group }
+        });
+        self.cached = None;
+        self.t = Targets { veil, k, depth, mid, w, h, cache };
         if rebuilt {
             self.build_annot();
         }
@@ -712,6 +800,54 @@ impl Renderer {
             self.text_count = self.text_static + v.len() as u32;
         }
 
+        // Past its first CACHE_FROM points a strand barely changes from frame to frame: its points stay where they are
+        // and only the camera moves, a fraction of a pixel a frame. That part, lines and dots, is drawn into a picture
+        // of its own, again only when the camera has carried it CACHE_DRIFT px or `cache_every` frames have passed (and
+        // on every frame of a fade), and laid back over the scene in between. The split is by ring slot: the scene draws each strand up to the first point the
+        // picture holds, which ages by a step each step, so the two meet without a gap or an overlap.
+        let head = world.trails.head as u32;
+        // the strip's vertex for ring age j: one per point up to `fresh`, then every other point, on a lattice fixed
+        // to the ring slots (None: j falls between two of its points)
+        let lattice = fresh + ((head + fresh) % 2);
+        let vert = |j: u32| if j < fresh { Some(j) } else if j >= lattice && (j - lattice).is_multiple_of(2) { Some(fresh + (j - lattice) / 2) } else { None };
+        let j_from = CACHE_FROM.min(fresh);
+        let dot_every = look.dot_every.max(1);
+        let dot_rows = len / dot_every;
+        let dot_first = if look.dots == Dots::Dissolve { (((look.dissolve - 0.14).max(0.0) * len as f32) as u32 / dot_every).min(dot_rows) } else { 0 };
+        // the first row of dots at or past ring age j
+        let dot_row = |j: u32| j.saturating_sub(head % dot_every).div_ceil(dot_every).clamp(dot_first, dot_rows);
+        let mut refresh = false;
+        let vp = proj * view;
+        let split = if self.t.cache.is_some() && live > j_from {
+            let settled = world.settled();
+            let still = self.cached.filter(|c| {
+                let k = world.trails.steps.wrapping_sub(c.steps);
+                settled
+                    && c.epoch == world.epoch
+                    && self.frame_no - c.frame < self.cache_every as u64
+                    && k < 32
+                    && c.j0 + (k as u32) < live
+                    && vert(c.j0 + k as u32).is_some()
+                    && drift(world, &c.vp, &vp, (sw, sh)) <= CACHE_DRIFT
+            });
+            let c = still.unwrap_or_else(|| {
+                refresh = true;
+                Cached { steps: world.trails.steps, epoch: world.epoch, j0: j_from, frame: self.frame_no, vp }
+            });
+            self.cached = Some(c);
+            Some(c.j0 + (world.trails.steps - c.steps) as u32)
+        } else {
+            self.cached = None;
+            None
+        };
+        self.frame_no += 1;
+        self.cache_draws += refresh as u64;
+        // the scene's share: flow vertices, and dot rows
+        let (flow_live, rows_live) = match split {
+            Some(j) => ((2 * (vert(j).unwrap_or(0) + 1)).min(flow_verts), dot_row(j)),
+            None => (flow_verts, dot_rows),
+        };
+
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let groups = n / m;
         let sheets = look.sheet && m > 1 && self.t.veil.is_none();
@@ -740,6 +876,49 @@ impl Renderer {
             rp.set_bind_group(0, &self.sheet.bind, &[]);
             rp.draw(0..sheet_verts, 0..groups * ((m - 2) / sheet_wide + 1));
             if let Some(p) = self.prof.as_mut() { let i = p.mark("veil"); rp.write_timestamp(&p.qs, i); }
+        }
+        if let (true, Some(c)) = (refresh, &self.t.cache) {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cache"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &c.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &c.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("start"); rp.write_timestamp(&p.qs, i); }
+            if sheets {
+                // only the sheet's depth: what hides the far lines
+                rp.set_pipeline(&self.cache_pipes.sheet);
+                rp.set_bind_group(0, &self.sheet.bind, &[]);
+                rp.draw(0..sheet_verts, 0..groups * ((m - 2) / sheet_wide + 1));
+            }
+            if look.line > 0.0 {
+                rp.set_pipeline(&self.cache_pipes.flow);
+                rp.set_bind_group(0, &self.flow.bind, &[]);
+                rp.draw(2 * j_from..flow_verts, 0..n);
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("flow old"); rp.write_timestamp(&p.qs, i); }
+            }
+            if look.dot > 0.0 {
+                let r0 = dot_row(j_from);
+                rp.set_pipeline(&self.cache_pipes.dot);
+                rp.set_bind_group(0, self.t.veil.as_ref().map(|v| &v.dot_bind).unwrap_or(&self.dot.bind), &[]);
+                if self.dot_list {
+                    rp.draw(r0 * n * 3..dot_rows * n * 3, 0..1);
+                } else {
+                    rp.draw(0..3, r0 * n..dot_rows * n);
+                }
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("dots old"); rp.write_timestamp(&p.qs, i); }
+            }
         }
         {
             let color = self.t.mid.as_ref().map(|m| &m.0).unwrap_or(target);
@@ -791,7 +970,7 @@ impl Renderer {
                 rp.set_bind_group(0, &self.flow.bind, &[]);
                 let st = self.prof.as_mut().and_then(|p| p.stat("flow"));
                 if let Some((qs, i)) = st { rp.begin_pipeline_statistics_query(qs, i); }
-                rp.draw(0..flow_verts, 0..n);
+                rp.draw(0..flow_live, 0..n);
                 if st.is_some() { rp.end_pipeline_statistics_query(); }
             if let Some(p) = self.prof.as_mut() { let i = p.mark("flow"); rp.write_timestamp(&p.qs, i); }
             }
@@ -801,11 +980,15 @@ impl Renderer {
                 rp.draw(0..2 * m, 0..groups * (live / look.cross_every.max(1)));
             if let Some(p) = self.prof.as_mut() { let i = p.mark("cross"); rp.write_timestamp(&p.qs, i); }
             }
-            if look.dot > 0.0 {
-                let every = look.dot_every.max(1);
-                let rows = len / every;
-                // dots that only appear where lines dissolve need only the tail's rows
-                let first = if look.dots == Dots::Dissolve { (((look.dissolve - 0.14).max(0.0) * len as f32) as u32 / every).min(rows) } else { 0 };
+            if let (Some(_), Some(c)) = (split, &self.t.cache) {
+                rp.set_pipeline(&self.cache_pipe);
+                rp.set_bind_group(0, &c.group, &[]);
+                rp.draw(0..3, 0..1);
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("cache"); rp.write_timestamp(&p.qs, i); }
+            }
+            // (dots that only appear where lines dissolve need only the tail's rows: see dot_first)
+            let (first, rows) = (dot_first, rows_live);
+            if look.dot > 0.0 && rows > first {
                 rp.set_pipeline(&self.dot.pipe);
                 rp.set_bind_group(0, self.t.veil.as_ref().map(|v| &v.dot_bind).unwrap_or(&self.dot.bind), &[]);
                 let st = self.prof.as_mut().and_then(|p| p.stat("dots"));

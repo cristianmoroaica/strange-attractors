@@ -84,9 +84,12 @@ pub fn bench(cfg: &Config, mode: Mode, size: (u32, u32), frames: u32, seed: u64)
         p.frames = 0;
     }
     let (mut cpu_sim, mut total) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    // (the frames step the world as the wallpaper would, at its frame rate: the cache redraws by how far the camera moved)
+    let dt = 1.0 / cfg.fps.max(1.0);
+    r.cache_draws = 0;
     for _ in 0..frames {
         let t0 = std::time::Instant::now();
-        world.update(1.0 / 30.0);
+        world.update(dt);
         cpu_sim += t0.elapsed();
         r.draw(&world, &view);
         wait();
@@ -112,6 +115,9 @@ pub fn bench(cfg: &Config, mode: Mode, size: (u32, u32), frames: u32, seed: u64)
     );
     if let Some(p) = &r.prof {
         println!("  {}", p.report());
+    }
+    if r.cache_draws > 0 {
+        println!("  cache drawn on {} of {} frames", r.cache_draws, frames);
     }
 }
 

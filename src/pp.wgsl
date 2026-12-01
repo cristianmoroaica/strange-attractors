@@ -191,3 +191,9 @@ fn fs_text(i: TOut) -> @location(0) vec4<f32> {
     if (p.g0.w > 1.0) { a = 1.0 - pow(max(1.0 - a, 0.0), p.g0.w); }
     return vec4<f32>(i.col.rgb * a, a);
 }
+
+// the older part of the strands, drawn a frame or two ago into a picture of its own (premultiplied), laid back over
+@fragment
+fn fs_cache(i: FOut) -> @location(0) vec4<f32> {
+    return textureLoad(t0, vec2<i32>(i.pos.xy), 0);
+}
