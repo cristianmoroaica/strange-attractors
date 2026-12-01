@@ -49,8 +49,18 @@ pub fn adapter(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, c
     a
 }
 
+/// `ATTRACTOR_PROF`: time every draw on the GPU (timestamp queries inside passes), where the adapter can
+pub fn profiling() -> bool {
+    std::env::var_os("ATTRACTOR_PROF").is_some()
+}
+
 pub fn device(adapter: &wgpu::Adapter) -> (wgpu::Device, wgpu::Queue) {
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).expect("device")
+    let want = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+    let mut d = wgpu::DeviceDescriptor::default();
+    if profiling() && adapter.features().contains(want) {
+        d.required_features = want | (adapter.features() & wgpu::Features::PIPELINE_STATISTICS_QUERY);
+    }
+    pollster::block_on(adapter.request_device(&d)).expect("device")
 }
 
 /// Prefer an 8-bit sRGB surface: the shaders output linear light and the GPU encodes it for the panel.

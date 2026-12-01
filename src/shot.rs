@@ -78,6 +78,11 @@ pub fn bench(cfg: &Config, mode: Mode, size: (u32, u32), frames: u32, seed: u64)
         r.draw(&world, &view);
     }
     wait();
+    if let Some(p) = r.prof.as_mut() {
+        p.collect(&device);
+        p.sums.clear();
+        p.frames = 0;
+    }
     let (mut cpu_sim, mut total) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     for _ in 0..frames {
         let t0 = std::time::Instant::now();
@@ -86,6 +91,9 @@ pub fn bench(cfg: &Config, mode: Mode, size: (u32, u32), frames: u32, seed: u64)
         r.draw(&world, &view);
         wait();
         total += t0.elapsed();
+        if let Some(p) = r.prof.as_mut() {
+            p.collect(&device);
+        }
     }
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / frames as f64;
     println!(
@@ -102,6 +110,9 @@ pub fn bench(cfg: &Config, mode: Mode, size: (u32, u32), frames: u32, seed: u64)
         world.trails.len,
         world.trails.lyapunov()
     );
+    if let Some(p) = &r.prof {
+        println!("  {}", p.report());
+    }
 }
 
 /// `--flicker N`: render N consecutive frames with the real pacing (`fps`, the configured speed, so the number of

@@ -62,6 +62,109 @@ struct Targets {
     h: u32,
 }
 
+/// GPU timestamps around every draw (see `gpu::profiling`): summed per label until `report`
+pub struct Prof {
+    qs: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    labels: Vec<&'static str>,
+    period: f64,
+    pub sums: Vec<(&'static str, f64)>,
+    pub frames: u32,
+    /// pipeline statistics per draw, where the device has them: vertex invocations, primitives out of the clipper,
+    /// fragment invocations
+    stats: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
+    stat_labels: Vec<&'static str>,
+    pub stat_sums: Vec<(&'static str, [f64; 3])>,
+}
+
+const PROF_MAX: u32 = 32;
+const STAT_MAX: u32 = 8;
+
+impl Prof {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Prof> {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
+            return None;
+        }
+        let qs = device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: PROF_MAX });
+        let size = PROF_MAX as u64 * 8;
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let stats = device.features().contains(wgpu::Features::PIPELINE_STATISTICS_QUERY).then(|| {
+            let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::PipelineStatistics(wgpu::PipelineStatisticsTypes::VERTEX_SHADER_INVOCATIONS | wgpu::PipelineStatisticsTypes::CLIPPER_PRIMITIVES_OUT | wgpu::PipelineStatisticsTypes::FRAGMENT_SHADER_INVOCATIONS),
+                count: STAT_MAX,
+            });
+            let size = STAT_MAX as u64 * 24;
+            let resolve = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+            let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            (qs, resolve, read)
+        });
+        Some(Prof { qs, resolve, read, labels: Vec::new(), period: queue.get_timestamp_period() as f64, sums: Vec::new(), frames: 0, stats, stat_labels: Vec::new(), stat_sums: Vec::new() })
+    }
+
+    /// the index for a timestamp after the draw called `label`
+    fn mark(&mut self, label: &'static str) -> u32 {
+        self.labels.push(label);
+        self.labels.len() as u32 - 1
+    }
+
+    /// the index for the statistics of the draw called `label`, if the device keeps them
+    fn stat(&mut self, label: &'static str) -> Option<(&wgpu::QuerySet, u32)> {
+        let (qs, _, _) = self.stats.as_ref()?;
+        self.stat_labels.push(label);
+        Some((qs, self.stat_labels.len() as u32 - 1))
+    }
+
+    /// after the frame's work has finished on the GPU: read the timestamps back and add them up
+    pub fn collect(&mut self, device: &wgpu::Device) {
+        if let (Some((_, _, read)), false) = (&self.stats, self.stat_labels.is_empty()) {
+            let n = self.stat_labels.len();
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            let v: Vec<u64> = bytemuck::cast_slice(&read.slice(..).get_mapped_range().expect("mapped")[..n * 24]).to_vec();
+            read.unmap();
+            for i in 0..n {
+                let x = [v[i * 3] as f64, v[i * 3 + 1] as f64, v[i * 3 + 2] as f64];
+                match self.stat_sums.iter_mut().find(|s| s.0 == self.stat_labels[i]) {
+                    Some(s) => (0..3).for_each(|k| s.1[k] += x[k]),
+                    None => self.stat_sums.push((self.stat_labels[i], x)),
+                }
+            }
+        }
+        let n = self.labels.len();
+        if n < 2 {
+            return;
+        }
+        self.read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        let t: Vec<u64> = bytemuck::cast_slice(&self.read.slice(..).get_mapped_range().expect("mapped")[..n * 8]).to_vec();
+        self.read.unmap();
+        for i in 1..n {
+            let ns = t[i].saturating_sub(t[i - 1]) as f64 * self.period;
+            match self.sums.iter_mut().find(|s| s.0 == self.labels[i]) {
+                Some(s) => s.1 += ns,
+                None => self.sums.push((self.labels[i], ns)),
+            }
+        }
+        self.frames += 1;
+    }
+
+    pub fn report(&self) -> String {
+        let f = self.frames.max(1) as f64;
+        let total: f64 = self.sums.iter().map(|s| s.1).sum();
+        let mut out = format!("gpu {:.3} ms:", total / f / 1e6);
+        for (l, ns) in &self.sums {
+            out += &format!("  {l} {:.3}", ns / f / 1e6);
+        }
+        for (l, x) in &self.stat_sums {
+            out += &format!("\n  {l:>6}: {:.2}M vertex invocations, {:.2}M primitives, {:.2}M fragments", x[0] / f / 1e6, x[1] / f / 1e6, x[2] / f / 1e6);
+        }
+        out
+    }
+}
+
 /// one of the strand passes: its own copy of the frame uniforms (each pass has its own stride) and its bind group
 struct Layer {
     buf: wgpu::Buffer,
@@ -115,6 +218,8 @@ pub struct Renderer {
     m: usize,
     seen_steps: u64,
     seen_epoch: u32,
+    /// GPU timings and counts per draw, with `ATTRACTOR_PROF`
+    pub prof: Option<Prof>,
 }
 
 /// the size the scene is drawn at, and the whole number it is scaled up by afterwards (0: by filtering, or not at all)
@@ -428,6 +533,7 @@ impl Renderer {
             m,
             seen_steps: 0,
             seen_epoch: u32::MAX,
+            prof: if crate::gpu::profiling() { Prof::new(device, queue) } else { None },
         };
         r.resize(out);
         if world.cfg.annotations || world.cfg.trackers {
@@ -499,6 +605,10 @@ impl Renderer {
 
     /// draw the world into `target` (which must be `format` and `out`-sized) and submit
     pub fn draw(&mut self, world: &World, target: &wgpu::TextureView) {
+        if let Some(p) = self.prof.as_mut() {
+            p.labels.clear();
+            p.stat_labels.clear();
+        }
         self.upload(world);
         let look = &world.look;
         let (view, proj, dist) = world.camera(self.out.0 as f32 / self.out.1 as f32);
@@ -618,9 +728,11 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("start"); rp.write_timestamp(&p.qs, i); }
             rp.set_pipeline(&self.veil_pipe);
             rp.set_bind_group(0, &self.sheet.bind, &[]);
             rp.draw(0..sheet_verts, 0..groups * ((m - 2) / sheet_wide + 1));
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("veil"); rp.write_timestamp(&p.qs, i); }
         }
         {
             let color = self.t.mid.as_ref().map(|m| &m.0).unwrap_or(target);
@@ -643,34 +755,44 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("start"); rp.write_timestamp(&p.qs, i); }
             rp.set_pipeline(&self.ground);
             rp.set_bind_group(0, &self.ground_bind, &[]);
             rp.draw(0..3, 0..1);
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("ground"); rp.write_timestamp(&p.qs, i); }
             if let (Some(bind), true) = (&self.text_bind, self.text_static > 0) {
                 rp.set_pipeline(&self.text);
                 rp.set_bind_group(0, bind, &[]);
                 rp.set_vertex_buffer(0, self.text_buf.slice(..));
                 rp.draw(0..self.text_static, 0..1);
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("text"); rp.write_timestamp(&p.qs, i); }
             }
             if look.motes > 0.0 {
                 rp.set_pipeline(&self.mote.pipe);
                 rp.set_bind_group(0, &self.mote.bind, &[]);
                 rp.draw(0..3, 0..320);
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("motes"); rp.write_timestamp(&p.qs, i); }
             }
             if sheets {
                 rp.set_pipeline(if look.wash > 0.0 { &self.sheet.pipe } else { &self.sheet_unseen });
                 rp.set_bind_group(0, &self.sheet.bind, &[]);
                 rp.draw(0..sheet_verts, 0..groups * ((m - 2) / sheet_wide + 1));
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("sheet"); rp.write_timestamp(&p.qs, i); }
             }
             if look.line > 0.0 {
                 rp.set_pipeline(&self.flow.pipe);
                 rp.set_bind_group(0, &self.flow.bind, &[]);
+                let st = self.prof.as_mut().and_then(|p| p.stat("flow"));
+                if let Some((qs, i)) = st { rp.begin_pipeline_statistics_query(qs, i); }
                 rp.draw(0..flow_verts, 0..n);
+                if st.is_some() { rp.end_pipeline_statistics_query(); }
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("flow"); rp.write_timestamp(&p.qs, i); }
             }
             if look.cross > 0.0 && m > 1 {
                 rp.set_pipeline(&self.cross.pipe);
                 rp.set_bind_group(0, &self.cross.bind, &[]);
                 rp.draw(0..2 * m, 0..groups * (live / look.cross_every.max(1)));
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("cross"); rp.write_timestamp(&p.qs, i); }
             }
             if look.dot > 0.0 {
                 let every = look.dot_every.max(1);
@@ -679,7 +801,11 @@ impl Renderer {
                 let first = if look.dots == Dots::Dissolve { (((look.dissolve - 0.14).max(0.0) * len as f32) as u32 / every).min(rows) } else { 0 };
                 rp.set_pipeline(&self.dot.pipe);
                 rp.set_bind_group(0, self.t.veil.as_ref().map(|v| &v.dot_bind).unwrap_or(&self.dot.bind), &[]);
+                let st = self.prof.as_mut().and_then(|p| p.stat("dots"));
+                if let Some((qs, i)) = st { rp.begin_pipeline_statistics_query(qs, i); }
                 rp.draw(0..3, first * n..rows * n);
+                if st.is_some() { rp.end_pipeline_statistics_query(); }
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("dots"); rp.write_timestamp(&p.qs, i); }
             }
             // the tracking boxes go over the form, as drafting marks would
             if let (Some(bind), true) = (&self.text_bind, self.text_count > self.text_static) {
@@ -687,6 +813,7 @@ impl Renderer {
                 rp.set_bind_group(0, bind, &[]);
                 rp.set_vertex_buffer(0, self.text_buf.slice(..));
                 rp.draw(self.text_static..self.text_count, 0..1);
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("trackers"); rp.write_timestamp(&p.qs, i); }
             }
         }
         if let Some((_, group)) = &self.t.mid {
@@ -703,9 +830,23 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("start"); rp.write_timestamp(&p.qs, i); }
             rp.set_pipeline(&self.blit);
             rp.set_bind_group(0, group, &[]);
             rp.draw(0..3, 0..1);
+            if let Some(p) = self.prof.as_mut() { let i = p.mark("blit"); rp.write_timestamp(&p.qs, i); }
+        }
+        if let Some(p) = &self.prof {
+            if let (Some((qs, resolve, read)), false) = (&p.stats, p.stat_labels.is_empty()) {
+                let n = p.stat_labels.len() as u32;
+                enc.resolve_query_set(qs, 0..n, resolve, 0);
+                enc.copy_buffer_to_buffer(resolve, 0, read, 0, n as u64 * 24);
+            }
+            let n = p.labels.len() as u32;
+            if n > 0 {
+                enc.resolve_query_set(&p.qs, 0..n, &p.resolve, 0);
+                enc.copy_buffer_to_buffer(&p.resolve, 0, &p.read, 0, n as u64 * 8);
+            }
         }
         self.queue.submit(Some(enc.finish()));
     }
