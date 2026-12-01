@@ -228,6 +228,8 @@ pub struct Renderer {
     /// the older part of the strands is drawn again at least every this many frames (`ATTRACTOR_CACHE`; 0: no cache)
     cache_every: u32,
     cached: Option<Cached>,
+    /// out-of-focus points may drift further before the cache is drawn again (`ATTRACTOR_DRIFT_BLUR=0`: no)
+    drift_blur: bool,
     frame_no: u64,
     /// how many frames drew the cache again
     pub cache_draws: u64,
@@ -265,11 +267,13 @@ struct Cached {
 /// The cache holds the strands from this ring age on. Younger points change under the eye: the dots swell in over
 /// their first 40 steps and the lines over their first 8, so those are drawn every frame.
 const CACHE_FROM: u32 = 48;
-/// The cache is drawn again once the camera has carried any of its points this far (px) from where it drew them.
+/// The cache is drawn again once the camera has carried any of its points this far (px) from where it drew them, or,
+/// for a point out of focus, this far for every pixel of its blur on top (a blur hides a move smaller than itself).
 const CACHE_DRIFT: f32 = 0.5;
 
-/// how far (px) the camera's move from `a` to `b` carries the older points on the screen, at most (over a sample)
-fn drift(world: &World, a: &glam::Mat4, b: &glam::Mat4, (w, h): (f32, f32)) -> f32 {
+/// How far the camera's move from `a` to `b` carries the older points on the screen, at most (over a sample), in
+/// units of each point's allowance: `blur(view depth)` px of blur (as the lines draw it) widen it by as much again.
+fn drift(world: &World, a: &glam::Mat4, b: &glam::Mat4, (w, h): (f32, f32), blur: impl Fn(f32) -> f32) -> f32 {
     let tr = &world.trails;
     let (n, len) = (tr.n, tr.len);
     let mut worst = 0.0f32;
@@ -285,7 +289,8 @@ fn drift(world: &World, a: &glam::Mat4, b: &glam::Mat4, (w, h): (f32, f32)) -> f
                 continue;
             }
             let (dx, dy) = ((u.x / u.w - v.x / v.w) * 0.5 * w, (u.y / u.w - v.y / v.w) * 0.5 * h);
-            worst = worst.max(dx.hypot(dy));
+            // (clip w is the view depth)
+            worst = worst.max(dx.hypot(dy) / (CACHE_DRIFT * (1.0 + blur(v.w))));
         }
     }
     worst
@@ -613,6 +618,7 @@ impl Renderer {
             cache_pipes,
             cache_every: std::env::var("ATTRACTOR_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
             cached: None,
+            drift_blur: std::env::var("ATTRACTOR_DRIFT_BLUR").map_or(true, |v| v != "0"),
             frame_no: 0,
             cache_draws: 0,
             out: (0, 0),
@@ -818,6 +824,9 @@ impl Renderer {
         let dot_row = |j: u32| j.saturating_sub(head % dot_every).div_ceil(dot_every).clamp(dot_first, dot_rows);
         let mut refresh = false;
         let vp = proj * view;
+        // a line's blur (px) at view depth w beyond its half pixel, as coc_of and widen in the shader have it
+        let by_blur = self.drift_blur;
+        let blur = |w: f32| if by_blur { (look.dof * (w - (dist + look.focus)).abs() / w.max(1e-3) * (dist * sh / 1080.0)).min(2.0) } else { 0.0 };
         let split = if self.t.cache.is_some() && live > j_from {
             let settled = world.settled();
             let still = self.cached.filter(|c| {
@@ -828,7 +837,7 @@ impl Renderer {
                     && k < 32
                     && c.j0 + (k as u32) < live
                     && vert(c.j0 + k as u32).is_some()
-                    && drift(world, &c.vp, &vp, (sw, sh)) <= CACHE_DRIFT
+                    && drift(world, &c.vp, &vp, (sw, sh), blur) <= 1.0
             });
             let c = still.unwrap_or_else(|| {
                 refresh = true;
